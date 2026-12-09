@@ -580,6 +580,57 @@ export function createHttpOAuthApp(config: HttpOAuthConfig, deps: HttpOAuthAppDe
     return oauthSessionId;
   };
 
+  /**
+   * Session objects outlive the request that opened them. Their callbacks are built here,
+   * not inside the request handler: V8 gives every closure in a function one shared scope,
+   * so a callback created in handleMcpPost would keep that request's req and res alive for
+   * as long as the session lasts.
+   */
+  const createSessionClient = (mcpSessionId: string, initialOAuthSessionId: string): FergusClient =>
+    new FergusClient({
+      tokenProvider: async () => {
+        // Use the token of the request being handled. Outside one, use the session's
+        // latest binding, and before init completes (e.g. during checkUserPermitted)
+        // the ID the session is being opened with.
+        const liveOAuthSessionId =
+          requestOAuthSession.getStore() ??
+          sessionManager.getOAuthSessionId(mcpSessionId) ??
+          initialOAuthSessionId;
+        return await tokenManager.getAccessToken(liveOAuthSessionId);
+      },
+      baseUrl: config.fergusBaseUrl,
+    });
+
+  const createSessionTransport = (
+    mcpSessionId: string,
+    fergusClient: FergusClient,
+    initialOAuthSessionId: string,
+    userId: string
+  ): StreamableHTTPServerTransport => {
+    const newTransport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => mcpSessionId,
+      onsessioninitialized: (newSessionId) => {
+        sessionManager.createSession(newSessionId, newTransport, fergusClient, initialOAuthSessionId, userId);
+        console.error('[MCP] Session initialized successfully');
+      },
+      // Disable DNS rebinding protection for remote OAuth connections
+      // Claude Desktop doesn't always send Origin headers
+      enableDnsRebindingProtection: false,
+      allowedHosts: config.allowedHosts,
+      allowedOrigins: config.allowedOrigins,
+    });
+
+    // Clean up MCP session on transport close
+    // Note: We don't delete OAuth tokens here as they should persist across MCP sessions
+    newTransport.onclose = () => {
+      if (newTransport.sessionId) {
+        console.error('[MCP] Closing transport for session');
+        sessionManager.deleteSession(newTransport.sessionId);
+      }
+    };
+    return newTransport;
+  };
+
   const handleMcpPost = async (req: Request, res: Response) => {
     // Some MCP clients omit one of the accepted streamable HTTP media types.
     // Normalize the header so the SDK transport does not reject otherwise-valid requests.
@@ -632,19 +683,7 @@ export function createHttpOAuthApp(config: HttpOAuthConfig, deps: HttpOAuthAppDe
       // can fall back to the session's latest OAuth session ID outside a request.
       const mcpSessionId = randomUUID();
 
-      const fergusClient = new FergusClient({
-        tokenProvider: async () => {
-          // Use the token of the request being handled. Outside one, use the session's
-          // latest binding, and before init completes (e.g. during checkUserPermitted)
-          // the ID the session is being opened with.
-          const liveOAuthSessionId =
-            requestOAuthSession.getStore() ??
-            sessionManager.getOAuthSessionId(mcpSessionId) ??
-            initialOAuthSessionId;
-          return await tokenManager.getAccessToken(liveOAuthSessionId);
-        },
-        baseUrl: config.fergusBaseUrl,
-      });
+      const fergusClient = createSessionClient(mcpSessionId, initialOAuthSessionId);
 
       // Verify the authenticated user is permitted to use this integration
       const permitted = await checkUserPermitted(fergusClient);
@@ -666,28 +705,8 @@ export function createHttpOAuthApp(config: HttpOAuthConfig, deps: HttpOAuthAppDe
       try {
         // Create transport (mcpSessionId was generated above so the tokenProvider closure
         // could capture it).
-        const newTransport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => mcpSessionId,
-          onsessioninitialized: (newSessionId) => {
-            sessionManager.createSession(newSessionId, newTransport, fergusClient, initialOAuthSessionId, userId);
-            console.error('[MCP] Session initialized successfully');
-          },
-          // Disable DNS rebinding protection for remote OAuth connections
-          // Claude Desktop doesn't always send Origin headers
-          enableDnsRebindingProtection: false,
-          allowedHosts: config.allowedHosts,
-          allowedOrigins: config.allowedOrigins,
-        });
+        const newTransport = createSessionTransport(mcpSessionId, fergusClient, initialOAuthSessionId, userId);
         transport = newTransport;
-
-        // Clean up MCP session on transport close
-        // Note: We don't delete OAuth tokens here as they should persist across MCP sessions
-        newTransport.onclose = () => {
-          if (newTransport.sessionId) {
-            console.error('[MCP] Closing transport for session');
-            sessionManager.deleteSession(newTransport.sessionId);
-          }
-        };
 
         // Create and connect MCP server
         const server = createMcpServer(fergusClient);
