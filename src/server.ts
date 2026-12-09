@@ -11,6 +11,11 @@ import {
   GetPromptRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { FergusAPIError, FergusClient } from './fergus-client.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+
+// The SDK only uses this to check elicitation replies, which this server never requests.
+// Without it each Server builds its own Ajv instance (~17 KB per session).
+const sharedJsonSchemaValidator = new AjvJsonSchemaValidator();
 
 // Tool handlers - consolidated imports
 import { manageJobsToolDefinition, handleManageJobs } from './tools/jobs.js';
@@ -81,6 +86,7 @@ export function createMcpServer(fergusClient: FergusClient): Server {
         prompts: {},
         resources: {}, // Enable resources for ChatGPT App templates
       },
+      jsonSchemaValidator: sharedJsonSchemaValidator,
     }
   );
 
